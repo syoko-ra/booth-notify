@@ -17,8 +17,8 @@
 ## 構成
 
 ```mermaid
-flowchart LR
-    U["利用者"] -- "予約" --> CAL["Googleカレンダー"]
+flowchart TB
+    U["利用者"] -- "予約" --> CAL["Google<br>カレンダー"]
     CAL -- "確定・取消のメール" --> CODE["Code.gs"]
     CAL -- "予約済みの時間帯" --> BOARD["Board.gs"]
     CODE --> SLACK["Slack"]
