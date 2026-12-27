@@ -1,35 +1,26 @@
 /**
- * 館内モニター（店舗サイトの booth.html）へ「予約が入っている時間」を渡すWebアプリ。
+ * 予約済みの時間帯を、館内モニターのページ（booth.html）へJSONで渡すWebアプリ。
  *
- * なぜ必要か:
- *   公開カレンダーのICSフィードには CORS ヘッダが付いていないため、ブラウザのJSからは
- *   直接読めない（2026-08-02 実測）。GASを1枚挟んでJSONに変換して配る。
+ * カレンダーの公開ICSにはCORSヘッダが無く、ブラウザから直接読めないので間に挟む。
  *
- * 設計メモ:
- * - 予約の読み取りは **CalendarApp 直読み**（2026-08-07変更）。Holiday.gs 導入時に
- *   calendar スコープが承認済みになったため、イベントタイトル「電話ブース予約 (名前)」から
- *   予約者名が取れる。CalendarApp が失敗したら従来の公開ICS（名前なし）へフォールバック
- *   ＝モニターは死なない
- * - **名前はスタッフキー一致時だけ返す**（2026-08-07 本人裁定・スタッフキー方式）:
- *   スクリプトプロパティ BOARD_STAFF_KEY と ?staff= が一致した応答にのみ n（名前）を含める。
- *   booth.html は公開URLのため、無条件で名前を載せるとネット上の誰でも予約者名を見られてしまう。
- *   店内モニター（Fire Stick）のURLにだけ ?staff=キー を付けて運用する
- * - 応答は30秒キャッシュ（匿名向け・スタッフ向けの2系統。混ざると匿名に名前が漏れる）
- * - 失敗してもモニターが落ちないよう、エラー時は busy:[] と ok:false を返す（キャッシュしない）
+ * - 予約はCalendarAppで読む。失敗したら公開ICSに切り替える（予約者名は取れない）
+ * - URLを知っていれば誰でも読めるので、予約者名は ?staff= の値が
+ *   スクリプトプロパティ BOARD_STAFF_KEY と一致したときだけ返す
+ * - 読み取りに失敗しても ok:false と空の busy を返し、モニターの表示を止めない
  */
 
-// 予約カレンダーの公開ICS URL（スクリプトプロパティ BOOTH_ICS_URL に設定。CalendarApp が失敗したときの予備経路）
+// 予約カレンダーの公開ICSのURL。CalendarAppで読めないときに使う
 var ICS_URL = PropertiesService.getScriptProperties().getProperty('BOOTH_ICS_URL');
-// 反映確認用の版マーカー。/exec の応答に rev として載せる＝「pushしたコードが本番に出ているか」を
-// ブラウザやcurlから1発で判定できる（デプロイがバージョン固定だとpushしても古い版が出続けるため）
+// 応答の rev に載せる版の印。Webアプリはデプロイし直すまで古い版で動くので、反映されたかをこれで確かめる
 var BOARD_CODE_REV = '2026-08-07a';
-var BOARD_CACHE_KEY = 'booth_busy_v2';          // 匿名向け（名前なし）
-var BOARD_CACHE_KEY_STAFF = 'booth_busy_v2s';   // スタッフ向け（名前あり）
-var BOARD_STAFF_KEY_PROP = 'BOARD_STAFF_KEY';   // スクリプトプロパティのキー名
-var BOARD_CACHE_SEC = 30; // モニター側は60秒ごとに取得＝反映は最悪90秒（2026-08-05: 60→30へ短縮）
-var BOARD_RANGE_DAYS = 21; // 今日から何日先まで返すか（モニター表示は1週間・余裕を持たせる）
+// 名前ありと名前なしでキャッシュを分ける。混ざると、キーの無い相手にも予約者名が返ってしまう
+var BOARD_CACHE_KEY = 'booth_busy_v2';          // 名前なし
+var BOARD_CACHE_KEY_STAFF = 'booth_busy_v2s';   // 名前あり
+var BOARD_STAFF_KEY_PROP = 'BOARD_STAFF_KEY';   // スクリプトプロパティの名前
+var BOARD_CACHE_SEC = 30; // モニターは60秒おきに読むので、予約が画面に出るまで最大90秒
+var BOARD_RANGE_DAYS = 21; // 今日から何日分を返すか。モニターに出す期間より長めに取る
 
-/** Webアプリ本体: {ok, updated, busy:[{s,e,n?}, ...]} を返す（n はスタッフキー一致時のみ） */
+/** {ok, rev, staff, updated, busy:[{s, e, n}]} を返す。s は開始、e は終了、n は予約者名（キーが一致したときだけ）。 */
 function doGet(e) {
   var staffKey = PropertiesService.getScriptProperties().getProperty(BOARD_STAFF_KEY_PROP);
   var isStaff = !!(staffKey && e && e.parameter && e.parameter.staff === staffKey);
@@ -54,9 +45,8 @@ function asJson(text) {
 }
 
 /**
- * 表示範囲内の予約済み時間帯を [{s,e,n?}] で返す。
- * 主経路 = CalendarApp（名前が取れる）／失敗時 = 公開ICS（名前なし・旧経路）。
- * フォールバックがあるので、万一 calendar スコープの承認が切れても掲示自体は生き続ける。
+ * 今日から BOARD_RANGE_DAYS 日分の、予約済みの時間帯を返す。
+ * カレンダーの権限が切れてもモニターに空き状況を出せるように、失敗したら公開ICSで読む。
  */
 function fetchBusy(withNames) {
   var now = new Date();
@@ -69,7 +59,7 @@ function fetchBusy(withNames) {
   }
 }
 
-/** CalendarApp で予約カレンダー（既定カレンダー）を直読みする */
+/** 予約用アカウントの既定のカレンダーから、予約済みの時間帯を読む。 */
 function fetchBusyFromCalendar(from, to, withNames) {
   var events = CalendarApp.getDefaultCalendar().getEvents(from, to);
   var out = [];
@@ -86,28 +76,26 @@ function fetchBusyFromCalendar(from, to, withNames) {
 }
 
 /**
- * イベントタイトルから表示用の名前を取り出す。
- * - 予約スケジュール経由のイベントは「電話ブース予約 (山田太郎)」形式（2026-08-03 通知メール件名で実測）
- *   → 末尾の括弧の中身が予約者名
- * - Holiday.gs の自動ブロックは「休業」とだけ出す（タイトル全文は掲示に長すぎる）
- * - それ以外の手動予定はタイトルをそのまま（スタッフが書いた用途メモがそのまま案内になる）
+ * 予定のタイトルから、モニターに出す名前を取り出す。
+ * サイトからの予約は「電話ブース予約 (山田太郎)」の形なので、末尾の括弧の中を使う。
+ * スタッフが手で入れた予定は、書いてある用途がそのまま案内になるのでタイトルを出す。
  */
 function pickBookerName(title) {
   title = String(title || '').trim();
   if (!title) return null;
-  if (title === '休業（自動ブロック）') return '休業'; // Holiday.gs BLOCK_TITLE と揃える
+  if (title === '休業（自動ブロック）') return '休業'; // Holiday.gs の BLOCK_TITLE と同じ文字にする
   var m = title.match(/\(([^()]+)\)\s*$/);
   if (m) return m[1].trim();
   return title.length > 20 ? title.slice(0, 20) + '…' : title;
 }
 
-/** 旧経路: 公開ICSを取得して [{s,e}] を返す（名前は含まれない） */
+/** 公開ICSから予約済みの時間帯を読む。予約者名は含まれない。 */
 function fetchBusyFromIcs(from, to) {
   var res = UrlFetchApp.fetch(ICS_URL, { muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) {
     throw new Error('ICS取得に失敗: HTTP ' + res.getResponseCode());
   }
-  // ICSは75オクテットで行が折り返される。継続行（行頭が空白/タブ）を畳んでから読む
+  // ICSの長い行は折り返され、続きの行は空白かタブで始まる。つなげてから読む
   var text = res.getContentText().replace(/\r?\n[ \t]/g, '');
 
   var out = [];
@@ -117,7 +105,7 @@ function fetchBusyFromIcs(from, to) {
     var s = pickIcsDate(b, 'DTSTART');
     var e = pickIcsDate(b, 'DTEND');
     if (!s || !e) continue;
-    if (e <= from || s >= to) continue; // 表示範囲外は捨てる
+    if (e <= from || s >= to) continue;
     out.push({ s: jstStamp(s), e: jstStamp(e) });
   }
   out.sort(function (a, b2) { return a.s < b2.s ? -1 : 1; });
@@ -126,7 +114,7 @@ function fetchBusyFromIcs(from, to) {
 
 /**
  * DTSTART / DTEND の行から Date を作る。
- * 3つの形に対応: 末尾Z=UTC ／ TZID付き=その地域時刻 ／ 日付のみ=終日予定
+ * 日付だけ（終日の予定）、末尾が Z（UTC）、TZID付き（地域の時刻）の3つの形がある。
  */
 function pickIcsDate(block, key) {
   var m = block.match(new RegExp('^' + key + '[^:\\r\\n]*:([0-9TZ]+)', 'm'));
@@ -138,24 +126,24 @@ function pickIcsDate(block, key) {
   var y = +v.substr(0, 4), mo = +v.substr(4, 2) - 1, d = +v.substr(6, 2);
   var h = +v.substr(9, 2), mi = +v.substr(11, 2), se = +v.substr(13, 2);
   if (/Z$/.test(v)) return new Date(Date.UTC(y, mo, d, h, mi, se));
-  return new Date(y, mo, d, h, mi, se); // TZID付き＝スクリプトのタイムゾーン(Asia/Tokyo)で解釈
+  return new Date(y, mo, d, h, mi, se); // TZID付きは、スクリプトのタイムゾーン（Asia/Tokyo）の時刻として読む
 }
 
-/** JSTの 'YYYY-MM-DDTHH:mm' 文字列にする */
+/** 日本時間の 'yyyy-MM-ddTHH:mm' にする。 */
 function jstStamp(date) {
   return Utilities.formatDate(date, 'Asia/Tokyo', "yyyy-MM-dd'T'HH:mm");
 }
 
-/** 動作確認用: Webアプリを叩かずに、実行ログへ返却JSON（匿名／スタッフ両方）を出す */
+/** 動作確認用。モニターに返すJSONを、名前なしと名前ありの両方でログに出す。 */
 function testBoardFeed() {
   var cache = CacheService.getScriptCache();
   cache.remove(BOARD_CACHE_KEY);
   cache.remove(BOARD_CACHE_KEY_STAFF);
-  console.log('匿名（名前なしのはず）: ' + doGet().getContent());
+  console.log('名前なし: ' + doGet().getContent());
   var key = PropertiesService.getScriptProperties().getProperty(BOARD_STAFF_KEY_PROP);
   if (key) {
-    console.log('スタッフ（名前ありのはず）: ' + doGet({ parameter: { staff: key } }).getContent());
+    console.log('名前あり: ' + doGet({ parameter: { staff: key } }).getContent());
   } else {
-    console.log('⚠ スタッフキー未設定: プロジェクトの設定 → スクリプトプロパティに ' + BOARD_STAFF_KEY_PROP + ' を追加してください');
+    console.log('名前あり: 未確認（スクリプトプロパティ ' + BOARD_STAFF_KEY_PROP + ' が未設定）');
   }
 }

@@ -1,80 +1,75 @@
 /**
- * 電話ブース予約 → Slack通知
+ * 個室ブースの予約メールを探して、Slackへ通知する。
  *
- * 予約用Googleアカウントの Gmail に届く予約メール（Googleカレンダー
- * 予約スケジュールの確定/キャンセル通知）を5分おきに検出し、Slackへ投稿する。
+ * 予約用のGoogleアカウントには、Googleカレンダーの予約スケジュールから
+ * 確定とキャンセルのメールが届く。これを5分おきに探す。設置の手順は README.md にある。
  *
- * 設置手順は README.md。必要なスクリプトプロパティ:
- *   SLACK_BOT_TOKEN   … botくんのBot User OAuth Token（xoxb-…）
- *   SLACK_CHANNEL_ID  … 投稿先チャンネルID（例 C0123456789）
- *
- * 設計メモ:
- * - 二重通知防止 = Gmailラベル「Slack通知済み」。Slack投稿が成功したスレッドにだけ付ける
- *   （投稿失敗時はラベルを付けず、次回実行で自動リトライ）
- * - メール本文のフォーマット変化に備え、パース失敗時は件名＋本文冒頭をそのまま流す（通知欠落ゼロ優先）
+ * スクリプトプロパティ:
+ *   SLACK_BOT_TOKEN        BotのBot User OAuth Token（xoxb-…）
+ *   SLACK_CHANNEL_ID       投稿先のチャンネルID（C0123456789 の形）
+ *   SLACK_MENTION_USER_ID  メンションする人のID（U0XXXXXXXXX の形、任意）
  */
 
+// Slackへの投稿が成功したスレッドにだけ付ける。失敗したものは次の回でもう一度送る
 var LABEL_NAME = 'Slack通知済み';
-// 予約通知は「予約スケジュール名（電話ブース予約）」が件名に必ず入る。
-// 送信元は calendar-notification ではなく **カレンダー所有者アカウント自身**（実測 2026-07-31）。
+// 予約メールの件名には、予約スケジュールの名前「電話ブース予約」が必ず入る。
+// 送信元はカレンダーの持ち主のアカウントになるので、送信元だけで探すと見つからない
 var SEARCH_QUERY = 'newer_than:2d -label:"' + LABEL_NAME +
   '" (subject:"電話ブース予約" OR from:calendar-notification@google.com)';
 
 /**
- * テスト実行: 実予約なしで配線を一発検証する。
- * ①プロパティ2件の有無 ②Gmail検索が動くか ③Slack投稿が通るか（テスト通知1件が飛ぶ）
- * 結果はSlackと実行ログの両方に出る。何度実行してもラベル等の状態は変えない。
+ * 設定の確認。実際の予約が無くても、プロパティ・Gmail検索・Slack投稿をまとめて確かめられる。
+ * Slackにテスト通知が1件届く。メールのラベルは変えない。
  */
 function test() {
   var props = PropertiesService.getScriptProperties();
   var results = [];
-  results.push((props.getProperty('SLACK_BOT_TOKEN') ? '✅' : '❌') + ' SLACK_BOT_TOKEN 設定');
-  results.push((props.getProperty('SLACK_CHANNEL_ID') ? '✅' : '❌') + ' SLACK_CHANNEL_ID 設定');
+  results.push((props.getProperty('SLACK_BOT_TOKEN') ? '設定済み' : '未設定') + ': SLACK_BOT_TOKEN');
+  results.push((props.getProperty('SLACK_CHANNEL_ID') ? '設定済み' : '未設定') + ': SLACK_CHANNEL_ID');
   var mention = props.getProperty('SLACK_MENTION_USER_ID');
-  results.push((mention ? '✅ メンション先: <@' + mention + '>' : 'ー メンションなし（SLACK_MENTION_USER_ID 未設定）'));
+  results.push((mention ? 'メンション先: <@' + mention + '>' : 'メンション先: なし（SLACK_MENTION_USER_ID が未設定）'));
 
   var me = Session.getActiveUser().getEmail();
-  results.push('ℹ 実行アカウント: ' + me + '（予約用アカウントで実行すること）');
+  results.push('実行アカウント: ' + me + '（予約用アカウントで実行すること）');
 
   try {
     var recent = GmailApp.search('from:(calendar-notification@google.com) newer_than:7d', 0, 10).length;
-    results.push('✅ Gmail検索OK（直近7日の予約系メール: ' + recent + '件）');
+    results.push('Gmail検索: 成功（直近7日のカレンダー通知メール ' + recent + '件）');
   } catch (e) {
-    results.push('❌ Gmail検索エラー: ' + e);
+    results.push('Gmail検索: 失敗 ' + e);
   }
 
-  var text = '🧪 *電話ブースSlack通知のテスト*\n' + results.join('\n') +
-    '\nこのメッセージが見えていればSlack配線は正常です。';
+  var text = '*電話ブースSlack通知のテスト*\n' + results.join('\n') +
+    '\nこのメッセージが届いていれば、Slackの設定は正常です。';
   var ok = postToSlack(text);
-  results.push(ok ? '✅ Slack投稿OK' : '❌ Slack投稿失敗（実行ログのエラーを確認: not_in_channel=bot未招待 / channel_not_found=ID間違い / invalid_auth=トークン間違い）');
+  results.push(ok ? 'Slack投稿: 成功' : 'Slack投稿: 失敗（実行ログのエラーを確認。not_in_channel はBotが未招待、channel_not_found はIDの間違い、invalid_auth はトークンの間違い）');
   console.log(results.join('\n'));
 }
 
 /**
- * 診断: 「通知が来ない」ときに実行する。実物のメールを見て原因を切り分ける。
- * ①トリガーが生きているか ②現行クエリのヒット数 ③直近2日の受信メール一覧（送信元・件名・ラベル有無）
- * 結果はSlackと実行ログの両方へ。※件名と送信元だけを出し、本文は出さない
+ * 通知が来ないときの調査。トリガーの有無、検索に当たった件数、直近2日の受信メールをSlackとログに出す。
+ * 受信メールは送信元と件名だけを出し、本文は出さない。
  */
 function diagnose() {
-  var out = ['🔍 *電話ブース通知の診断*'];
+  var out = ['*電話ブース通知の診断*'];
 
   var trigs = ScriptApp.getProjectTriggers().map(function (t) {
     return t.getHandlerFunction() + '(' + t.getEventType() + ')';
   });
-  out.push(trigs.length ? '✅ トリガー: ' + trigs.join(', ') : '❌ トリガーなし → setup を実行すること');
+  out.push(trigs.length ? 'トリガー: ' + trigs.join(', ') : 'トリガー: なし（setup を実行してください）');
 
   try {
-    out.push('現行クエリのヒット: ' + GmailApp.search(SEARCH_QUERY, 0, 20).length + '件');
-    out.push('（クエリ: `' + SEARCH_QUERY + '`）');
+    out.push('検索に当たったメール: ' + GmailApp.search(SEARCH_QUERY, 0, 20).length + '件');
+    out.push('（検索条件: `' + SEARCH_QUERY + '`）');
   } catch (e) {
-    out.push('❌ クエリ実行エラー: ' + e);
+    out.push('検索エラー: ' + e);
   }
 
   var label = GmailApp.getUserLabelByName(LABEL_NAME);
-  out.push(label ? '✅ ラベル「' + LABEL_NAME + '」あり（付与済み ' + label.getThreads(0, 50).length + '件）'
-                 : 'ー ラベル未作成');
+  out.push(label ? 'ラベル「' + LABEL_NAME + '」: あり（付与済み ' + label.getThreads(0, 50).length + '件）'
+                 : 'ラベル: 未作成');
 
-  out.push('--- 直近2日の受信メール（送信元 / 件名）---');
+  out.push('直近2日の受信メール（送信元 / 件名）');
   var recent = GmailApp.search('newer_than:2d', 0, 15);
   if (!recent.length) {
     out.push('（受信メールが1件もありません）');
@@ -85,25 +80,25 @@ function diagnose() {
       out.push((labeled ? '[済] ' : '[未] ') + m.getFrom() + ' / ' + m.getSubject());
     });
   }
-  out.push('→ 予約通知の送信元がクエリと違う場合は、この送信元をClaudeに伝えてください');
+  out.push('予約メールの件名や送信元が検索条件と違う場合は、SEARCH_QUERY を直してください');
 
   var text = out.join('\n');
   console.log(text);
   postToSlack(text);
 }
 
-/** 初回に1回だけ実行: 権限承認＋5分トリガー設置＋ラベル作成 */
+/** 最初に1回だけ実行する。権限を承認し、ラベルと5分おきのトリガーを作る。 */
 function setup() {
   GmailApp.getUserLabelByName(LABEL_NAME) || GmailApp.createLabel(LABEL_NAME);
-  // 自分のトリガーだけ張り替える（Holiday.gs の1時間トリガーを巻き込み削除しない）
+  // Holiday.gs のトリガーを消さないように、自分の分だけ作り直す
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === 'checkBookings') ScriptApp.deleteTrigger(t);
   });
   ScriptApp.newTrigger('checkBookings').timeBased().everyMinutes(5).create();
-  checkBookings(); // その場で1回実行（動作確認を兼ねる）
+  checkBookings(); // その場で1回動かして確かめる
 }
 
-/** 本体: 未通知の予約メールを探してSlackへ */
+/** まだ通知していない予約メールを探し、Slackへ投稿する。5分おきに動く。 */
 function checkBookings() {
   var label = GmailApp.getUserLabelByName(LABEL_NAME) || GmailApp.createLabel(LABEL_NAME);
   var threads = GmailApp.search(SEARCH_QUERY, 0, 20);
@@ -116,24 +111,25 @@ function checkBookings() {
   });
 }
 
-/** 件名＋本文からSlack向けの短いメッセージを組み立てる */
+/** 予約メールの件名と本文から、Slackに投稿する文を作る。 */
 function buildSlackText(subject, body) {
-  var kind = '📩 予約関連の通知';
-  if (/キャンセル|Cancell?ed/.test(subject)) kind = '🚫 *予約キャンセル*';
-  else if (/更新|変更|Rescheduled|Updated/.test(subject)) kind = '🔁 *予約変更*';
-  else if (/予約が完了|新しい予約|Booked|予約が確定/.test(subject)) kind = '📞 *新しい予約*';
+  var kind = '予約関連の通知';
+  if (/キャンセル|Cancell?ed/.test(subject)) kind = '*予約キャンセル*';
+  else if (/更新|変更|Rescheduled|Updated/.test(subject)) kind = '*予約変更*';
+  else if (/予約が完了|新しい予約|Booked|予約が確定/.test(subject)) kind = '*新しい予約*';
 
   var lines = [kind];
-  // 件名例: 予約が完了しました: 電話ブース予約 (山田太郎) - 2026年 8月 3日 (月) 午後5:30 ～ 午後6時 (JST) (…)
+  // 件名の例: 予約が完了しました: 電話ブース予約 (山田太郎) - 2026年 8月 3日 (月) 午後5:30 ～ 午後6時 (JST) (…)
   var m = subject.match(/[:：]\s*.+?\s*\((.+?)\)\s*-\s*(.+?)\s*\(JST\)/);
   if (m) {
-    lines.push('👤 ' + m[1]);
-    lines.push('🕐 ' + m[2]);
+    lines.push('名前: ' + m[1]);
+    lines.push('日時: ' + m[2]);
   } else {
+    // 件名の形が変わって読み取れないときも、通知を落とさず件名をそのまま送る
     lines.push('件名: ' + subject);
   }
 
-  // 本文から要点をベストエフォートで抽出（日時・名前・メール・電話）
+  // 本文の形は決まっていないので、日時や連絡先らしい行だけを拾う
   var picked = [];
   var interesting = /(\d{1,2}月\s?\d{1,2}日|\d{1,2}:\d{2}|電話|メール|@|様|さん)/;
   var noise = /(https?:\/\/|カレンダー|Google|返信|通知|配信停止|unsubscribe|=+|-{4,})/i;
@@ -150,9 +146,8 @@ function buildSlackText(subject, body) {
 }
 
 /**
- * Slack chat.postMessage。成功=true
- * SLACK_MENTION_USER_ID（例 U0XXXXXXXXX）が設定されていれば冒頭にメンションを付ける。
- * 相手を変える/やめる場合はスクリプトプロパティを書き換えるだけでよい（コード変更不要）。
+ * Slackへ投稿し、成功したら true を返す。
+ * SLACK_MENTION_USER_ID があれば、先頭にその人へのメンションを付ける。
  */
 function postToSlack(text) {
   var props = PropertiesService.getScriptProperties();
